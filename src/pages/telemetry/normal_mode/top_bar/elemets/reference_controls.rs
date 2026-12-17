@@ -1,5 +1,3 @@
-use std::fs;
-
 use crate::{
     components::button::button,
     pages::telemetry::telemetry_main::TelemetryPage,
@@ -17,8 +15,7 @@ impl TelemetryPage {
                 .selectable(false),
         );
 
-        #[expect(clippy::collapsible_if)]
-        if button(
+        let select_clicked = button(
             ui,
             vec2(140.0, 32.0),
             CornerRadius::same(8),
@@ -27,31 +24,23 @@ impl TelemetryPage {
             FontId::new(14.0, FontFamily::Proportional),
             Color32::WHITE,
         )
-        .clicked()
-        {
-            if let Some(path) = rfd::FileDialog::new()
+        .clicked();
+
+        if select_clicked
+            && let Some(path) = rfd::FileDialog::new()
                 .set_title("Select a reference file")
-                .set_directory(
-                    self.settings_provider
-                        .record_save_path
-                        .read()
-                        .unwrap()
-                        .clone(),
-                )
+                .set_directory(&*self.settings_provider.record_save_path.read().unwrap())
                 .add_filter("JSON files", &["json"])
                 .pick_file()
-            {
-                let contents = fs::read_to_string(path).unwrap_or_default();
-                let save_data: SaveData = serde_json::from_str(&contents).unwrap_or_default();
-
-                self.ref_lap_override = Some(Lap {
-                    datapoints: save_data.lap_data,
-                    distances: save_data.distances,
-                    positions: save_data.positions,
-                    times: save_data.times,
-                    laptime: Some(save_data.lap_time),
-                });
-            }
+            && let Some(save_data) = SaveData::load(&path)
+        {
+            self.ref_lap_override = Some(Lap {
+                datapoints: save_data.lap_data,
+                distances: save_data.distances,
+                positions: save_data.positions,
+                times: save_data.times,
+                laptime: Some(save_data.lap_time),
+            });
         }
         if button(
             ui,

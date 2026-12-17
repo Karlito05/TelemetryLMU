@@ -1,16 +1,15 @@
 use crate::{
     pages::telemetry::{
-        edit_mode::graphs::graph_dummy::graph_dummy_main::graph_edit, telemetry_main::TelemetryPage,
+        edit_mode::graphs::graph_dummy::graph_dummy_main::graph_edit,
+        telemetry_main::{TelemetryPage, stacked_graph_style},
     },
     providers::telemetry_provider::telemetry_value_type::TelemetryValueType,
 };
 use eframe::egui::*;
 
-// TODO: Refactor this
-
 pub(super) enum GraphChange {
     Height(usize, f32), // Height delta in percent (0-1)
-    Type(usize, String),
+    Type(usize, TelemetryValueType),
     Color(usize, Color32),
     Gridlines(usize, i32),
     Reference(usize, bool),
@@ -24,74 +23,24 @@ impl TelemetryPage {
     ) {
         ui.put(graphs_rect, |ui: &mut Ui| {
             ui.vertical(|ui| {
+                let graphs = &self.edit_mode_context.layout.graphs;
                 let mut changes: Vec<GraphChange> = vec![];
-                for (i, graph_info) in self.edit_mode_context.layout.graphs.iter().enumerate() {
-                    if i == self.edit_mode_context.layout.graphs.len() - 1 {
-                        if let Some(gc) = graph_edit(
-                            ui,
-                            i,
-                            graph_info,
-                            vec2(
-                                graphs_rect.width(),
-                                graph_info.size_percent * graphs_rect.height(),
-                            ),
-                            false,
-                            CornerRadius {
-                                ne: 0,
-                                nw: 0,
-                                sw: 24,
-                                se: 24,
-                            },
-                        ) {
-                            changes.push(gc);
-                        }
-                    } else if i == 0 {
-                        if let Some(gc) = graph_edit(
-                            ui,
-                            i,
-                            graph_info,
-                            vec2(
-                                graphs_rect.width(),
-                                graph_info.size_percent * graphs_rect.height() - 3.0,
-                            ),
-                            true,
-                            CornerRadius {
-                                ne: 24,
-                                nw: 24,
-                                sw: 0,
-                                se: 0,
-                            },
-                        ) {
-                            changes.push(gc);
-                        }
-                    } else if self.edit_mode_context.layout.graphs.len() == 1 {
-                        if let Some(gc) = graph_edit(
-                            ui,
-                            i,
-                            graph_info,
-                            vec2(
-                                graphs_rect.width(),
-                                graph_info.size_percent * graphs_rect.height(),
-                            ),
-                            false,
-                            CornerRadius::same(24),
-                        ) {
-                            changes.push(gc);
-                        }
-                    } else {
-                        if let Some(gc) = graph_edit(
-                            ui,
-                            i,
-                            graph_info,
-                            vec2(
-                                graphs_rect.width(),
-                                graph_info.size_percent * graphs_rect.height() - 3.0,
-                            ),
-                            true,
-                            CornerRadius::same(0),
-                        ) {
-                            changes.push(gc);
-                        }
+                for (i, graph_info) in graphs.iter().enumerate() {
+                    let (corner_radius, height_adjust) = stacked_graph_style(i, graphs.len());
+                    let is_last = i + 1 == graphs.len();
+                    if let Some(gc) = graph_edit(
+                        ui,
+                        i,
+                        graph_info,
+                        vec2(
+                            graphs_rect.width(),
+                            graph_info.size_percent * graphs_rect.height() + height_adjust,
+                        ),
+                        // The last graph has no neighbour below to trade height with.
+                        !is_last,
+                        corner_radius,
+                    ) {
+                        changes.push(gc);
                     }
                 }
 
@@ -143,8 +92,7 @@ impl TelemetryPage {
                             }
                         }
                         GraphChange::Type(i, new_type) => {
-                            self.edit_mode_context.layout.graphs[i].ref_val_type =
-                                TelemetryValueType::from_string(&new_type);
+                            self.edit_mode_context.layout.graphs[i].ref_val_type = new_type;
                         }
                         GraphChange::Color(i, new_color) => {
                             self.edit_mode_context.layout.graphs[i].color = new_color;

@@ -37,17 +37,8 @@ pub fn color_picker(
             rect.size().y / 2.0,
         ) + rect.min.to_vec2(),
         Align2::CENTER_CENTER,
-        Color32::from(new)
-            .to_hex()
-            .to_string()
-            .chars()
-            .rev()
-            .skip(2)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect::<String>(), // This whole ordeal just removes the last 2 chars from the
-        // string. AKA the FF for alpha which is not needed
+        // The picker is opaque-only, so show "#rrggbb" without the alpha.
+        ecolor::HexColor::Hex6(Color32::from(new)).to_string(),
         font,
         text_color,
     );

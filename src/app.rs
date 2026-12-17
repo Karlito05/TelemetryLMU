@@ -5,9 +5,8 @@ use crate::{
         settings::settings_main::SettingsPage, telemetry::telemetry_main::TelemetryPage,
     },
     providers::{
-        settings_provider::SettingsProvider,
-        state_provider::StateProvider,
-        telemetry_provider::{interface::Interface, telemetry_provider_main::Telemetry},
+        settings_provider::SettingsProvider, state_provider::StateProvider,
+        telemetry_provider::telemetry_provider_main::Telemetry,
     },
 };
 use eframe::egui::*;
@@ -26,8 +25,6 @@ pub struct App {
     #[serde(skip)]
     settings_page: SettingsPage,
     #[serde(skip)]
-    interface: Interface,
-    #[serde(skip)]
     telemetry_provider: Arc<Option<Telemetry>>,
 }
 
@@ -38,9 +35,7 @@ impl App {
         } else {
             Default::default()
         };
-        app.telemetry_provider = Arc::new(
-            Telemetry::new("/dev/shm/LMU_Data".into(), app.settings_provider.clone()).ok(),
-        );
+        app.telemetry_provider = Arc::new(Telemetry::new(app.settings_provider.clone()).ok());
 
         app.sidebar = Sidebar::new(app.settings_provider.clone(), app.state_provider.clone());
         app.settings_page =
@@ -58,8 +53,12 @@ impl App {
         app.map_page = MapPage::new(app.settings_provider.clone(), app.state_provider.clone());
         app.map_page.first_entry = first_launch_map_page;
 
-        let cur_layout_index = app.telemetry_page.cur_layout_index;
         let layouts = app.telemetry_page.layouts;
+        // Guard against a stale index from a hand-edited or older save file.
+        let cur_layout_index = app
+            .telemetry_page
+            .cur_layout_index
+            .min(layouts.len().saturating_sub(1));
         let first_launch_telemetry_page = app.telemetry_page.first_entry;
         app.telemetry_page = TelemetryPage::new(
             app.settings_provider.clone(),
@@ -76,11 +75,13 @@ impl App {
 }
 
 impl Default for App {
+    /// Cheap placeholder state, also used by serde for missing fields. It doesn't connect to the
+    /// game: `App::new` replaces the telemetry provider (and everything holding it) afterwards,
+    /// so connecting here would start a second, never-used polling thread.
     fn default() -> Self {
         let settings_provider = Arc::new(SettingsProvider::default());
         let state_provider = Arc::new(StateProvider::default());
-        let telemetry_provider =
-            Arc::new(Telemetry::new("/dev/shm/LMU_Data".into(), settings_provider.clone()).ok());
+        let telemetry_provider = Arc::new(None);
         Self {
             sidebar: Sidebar::new(settings_provider.clone(), state_provider.clone()),
             map_page: MapPage::new(settings_provider.clone(), state_provider.clone()),
@@ -95,7 +96,6 @@ impl Default for App {
                 state_provider.clone(),
                 telemetry_provider.clone(),
             ),
-            interface: Interface::new("/dev/shm/LMU_Data"),
             telemetry_provider,
             state_provider,
             settings_provider,
@@ -152,13 +152,8 @@ impl App {
                                 Color32::from_white_alpha(17),
                                 &mut self.settings_provider.name.write().unwrap(),
                                 FontSelection::FontId(FontId::proportional(16.0)),
-                                32,
+                                15,
                             );
-                            let mut name = self.settings_provider.name.write().unwrap();
-                            let name_len = name.len();
-                            if name.len() >= 16 {
-                                name.remove( name_len - 1);
-                            }
                         })
                     });
                     ui.add_space(4.0);
@@ -269,7 +264,6 @@ impl App {
                     ui.label(RichText::new("Here you must select a folder where your laps should be stored!").size(16.0));
                     ui.separator();
                     ui.label(RichText::new("You can change all of these and more in the settings which you can get to by clicking the settings icon on the sidebar!").size(20.0));
-                    #[expect(clippy::collapsible_if)]
                     if button(
                         ui,
                         vec2(64.0, 32.0),
@@ -280,10 +274,9 @@ impl App {
                         Color32::WHITE,
                     )
                     .clicked()
+                        && !self.settings_provider.record_save_path.read().unwrap().is_empty()
                     {
-                        if !self.settings_provider.record_save_path.read().unwrap().is_empty() {
-                           *self.state_provider.global_first_launch.write().unwrap() = false;
-                        }
+                        *self.state_provider.global_first_launch.write().unwrap() = false;
                     }
                 });
             });

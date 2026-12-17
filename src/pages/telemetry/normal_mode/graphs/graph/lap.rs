@@ -21,22 +21,22 @@ pub(super) fn draw_lap(
     let mut size = rect.size();
     size.y -= margins;
     let pos = rect.min;
-    let mut points: Vec<Pos2> = vec![];
-
-    for i in 0..lap.values.len().min(lap.distances.len()) {
-        points.push(pos2(
-            TelemetryValueType::normalize_distance_into_lap(telemetry, lap.distances[i] as f64)
-                as f32
-                * size.x
-                + pos.x,
-            (1.0 - graph_info
+    let points: Vec<Pos2> = lap
+        .values
+        .iter()
+        .zip(lap.distances)
+        .map(|(&value, &distance)| {
+            let x =
+                TelemetryValueType::normalize_distance_into_lap(telemetry, distance as f64) as f32;
+            let y = graph_info
                 .ref_val_type
-                .normalize(lap.values[i] as f64, telemetry, car_num) as f32)
-                * size.y
-                + pos.y
-                + margins / 2.0,
-        ));
-    }
+                .normalize(value as f64, telemetry, car_num) as f32;
+            pos2(
+                x * size.x + pos.x,
+                (1.0 - y) * size.y + pos.y + margins / 2.0,
+            )
+        })
+        .collect();
 
     painter.add(Shape::line(points, stroke));
 }

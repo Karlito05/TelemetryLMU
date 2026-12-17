@@ -11,6 +11,9 @@ use crate::{
 use eframe::egui::*;
 use std::{sync::Arc, time::Duration};
 
+const CAR_1_COLOR: Color32 = Color32::from_rgb(19, 141, 241);
+const CAR_2_COLOR: Color32 = Color32::from_rgb(255, 107, 53);
+
 #[derive(serde::Deserialize, serde::Serialize, Debug, Default)]
 #[serde(default)]
 pub struct MapPage {
@@ -111,24 +114,10 @@ impl MapPage {
         if self.first_entry && !*self.state_provider.global_first_launch.read().unwrap() {
             self.first_entry(ui);
         }
-        {
-            *self.state_provider.sidebar_open.write().unwrap() =
-                ui.viewport_rect().width() > 1500.0;
-        }
-        let max_time = self
-            .car_1_info
-            .as_ref()
-            .unwrap_or(&CarInfo::default())
-            .laptime
-            .max(
-                self.car_2_info
-                    .as_ref()
-                    .unwrap_or(&CarInfo::default())
-                    .laptime,
-            );
-
+        *self.state_provider.sidebar_open.write().unwrap() = ui.viewport_rect().width() > 1500.0;
         let time_1 = self.car_1_info.as_ref().map_or(0.0, |x| x.laptime);
         let time_2 = self.car_2_info.as_ref().map_or(0.0, |x| x.laptime);
+        let max_time = time_1.max(time_2);
 
         let offset = time_1.min(time_2) / time_1.max(time_2);
 
@@ -200,73 +189,28 @@ impl MapPage {
             ui.viewport_rect().max - vec2(16.0, 16.0),
         );
 
-        if let Some(tr) = self.track_reference.clone() {
-            self.draw_map_view(
-                ui,
-                map_rect,
-                &[
-                    (
-                        &self.car_1.iter().map(|dp| dp.pos).collect(),
-                        Color32::from_rgb(19, 141, 241),
-                    ),
-                    (
-                        &self.car_2.iter().map(|dp| dp.pos).collect(),
-                        Color32::from_rgb(255, 107, 53),
-                    ),
-                    (&tr.0, Color32::WHITE),
-                    (&tr.1, Color32::WHITE),
-                ],
-            );
-        } else {
-            self.draw_map_view(
-                ui,
-                map_rect,
-                &[
-                    (
-                        &self.car_1.iter().map(|dp| dp.pos).collect(),
-                        Color32::from_rgb(19, 141, 241),
-                    ),
-                    (
-                        &self.car_2.iter().map(|dp| dp.pos).collect(),
-                        Color32::from_rgb(255, 107, 53),
-                    ),
-                ],
-            );
-        }
-        if let Some(i) = self.cur_dp_1 {
-            let car_1_pos = if i < self.car_1.len() {
-                self.car_1[i].pos
-            } else {
-                if let Some(v) = self.car_1.last() {
-                    v.pos
-                } else {
-                    pos2(0.0, 0.0)
-                }
-            };
-
-            ui.painter().circle_filled(
-                self.to_screen(map_rect, car_1_pos.to_vec2()),
-                2.0 * self.zoom,
-                Color32::from_rgb(19, 141, 241),
-            );
+        let painter = self.draw_map_view(ui, map_rect);
+        let car_1_points = self.car_1.iter().map(|dp| dp.pos);
+        self.paint_line(&painter, map_rect, car_1_points, CAR_1_COLOR);
+        let car_2_points = self.car_2.iter().map(|dp| dp.pos);
+        self.paint_line(&painter, map_rect, car_2_points, CAR_2_COLOR);
+        if let Some((line_1, line_2)) = &self.track_reference {
+            self.paint_line(&painter, map_rect, line_1.iter().copied(), Color32::WHITE);
+            self.paint_line(&painter, map_rect, line_2.iter().copied(), Color32::WHITE);
         }
 
-        if let Some(i) = self.cur_dp_2 {
-            let car_2_pos = if i < self.car_2.len() {
-                self.car_2[i].pos
-            } else {
-                if let Some(v) = self.car_2.last() {
-                    v.pos
-                } else {
-                    pos2(0.0, 0.0)
-                }
-            };
-
-            ui.painter().circle_filled(
-                self.to_screen(map_rect, car_2_pos.to_vec2()),
-                2.0 * self.zoom,
-                Color32::from_rgb(255, 107, 53),
-            );
+        for (car, cur_dp, color) in [
+            (&self.car_1, self.cur_dp_1, CAR_1_COLOR),
+            (&self.car_2, self.cur_dp_2, CAR_2_COLOR),
+        ] {
+            // The interpolated index can land past the end; clamp to the last sample.
+            if let Some(dp) = cur_dp.and_then(|i| car.get(i).or(car.last())) {
+                ui.painter().circle_filled(
+                    self.to_screen(map_rect, dp.pos.to_vec2()),
+                    2.0 * self.zoom,
+                    color,
+                );
+            }
         }
 
         let controls_rect = Rect::from_min_max(

@@ -2,7 +2,7 @@ use core::fmt;
 
 use crate::providers::telemetry_provider::interface::{SharedMemoryObjectOut, TelemVect3};
 
-#[derive(serde::Deserialize, serde::Serialize, Clone, Default, Debug)]
+#[derive(serde::Deserialize, serde::Serialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum TelemetryValueType {
     #[default]
     Rpm,
@@ -12,26 +12,22 @@ pub enum TelemetryValueType {
     Delta,
     Gear,
     Steering,
-
-    Max,
 }
 
-impl TryFrom<usize> for TelemetryValueType {
-    type Error = ();
+impl TelemetryValueType {
+    /// Number of recorded value types; the length of every per-type array.
+    pub const COUNT: usize = Self::ALL.len();
 
-    fn try_from(value: usize) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::Rpm),
-            1 => Ok(Self::Speed),
-            2 => Ok(Self::Throttle),
-            3 => Ok(Self::Brake),
-            4 => Ok(Self::Delta),
-            5 => Ok(Self::Gear),
-            6 => Ok(Self::Steering),
-
-            _ => Err(()),
-        }
-    }
+    /// Every value type, in recording order (`ALL[t as usize] == t`).
+    pub const ALL: [Self; 7] = [
+        Self::Rpm,
+        Self::Speed,
+        Self::Throttle,
+        Self::Brake,
+        Self::Delta,
+        Self::Gear,
+        Self::Steering,
+    ];
 }
 
 impl fmt::Display for TelemetryValueType {
@@ -44,53 +40,33 @@ impl fmt::Display for TelemetryValueType {
             Self::Delta => "delta",
             Self::Gear => "gear",
             Self::Steering => "steering",
-
-            Self::Max => panic!("Can't call to_string on TelemetryValueType::Max"),
         };
-        write!(f, "{s}")
+        f.write_str(s)
     }
 }
 
 impl TelemetryValueType {
     pub fn get_value(&self, t: &SharedMemoryObjectOut, driver: usize) -> f64 {
+        let info = &t.telemetry.telemetry_info[driver];
         match self {
-            Self::Rpm => t.telemetry.telemetry_info[driver].m_engine_rpm,
-            Self::Speed => -t.telemetry.telemetry_info[driver].m_local_vel.z * 3.6,
-            Self::Throttle => t.telemetry.telemetry_info[driver].m_unfiltered_throttle,
-            Self::Brake => t.telemetry.telemetry_info[driver].m_unfiltered_brake,
-            Self::Delta => t.telemetry.telemetry_info[driver].m_delta_best,
-            Self::Gear => t.telemetry.telemetry_info[driver].m_gear as f64,
-            Self::Steering => t.telemetry.telemetry_info[driver].m_unfiltered_steering,
-
-            Self::Max => panic!("Can't call get value on TelemetryValueType::Max"),
+            Self::Rpm => info.m_engine_rpm,
+            Self::Speed => -info.m_local_vel.z * 3.6,
+            Self::Throttle => info.m_unfiltered_throttle,
+            Self::Brake => info.m_unfiltered_brake,
+            Self::Delta => info.m_delta_best,
+            Self::Gear => info.m_gear as f64,
+            Self::Steering => info.m_unfiltered_steering,
         }
     }
 
-    pub fn from_string(s: &str) -> Self {
-        match s {
-            "rpm" => Self::Rpm,
-            "speed" => Self::Speed,
-            "throttle" => Self::Throttle,
-            "brake" => Self::Brake,
-            "delta" => Self::Delta,
-            "gear" => Self::Gear,
-            "steering" => Self::Steering,
-
-            other => panic!("Unknown TelemetryValueType: {other}"),
-        }
-    }
-
-    pub fn get_unit(&self) -> String {
+    pub fn get_unit(&self) -> &'static str {
         match self {
-            Self::Rpm => "RPM".to_owned(),
-            Self::Speed => "km/h".to_owned(),
-            Self::Throttle => "%".to_owned(),
-            Self::Brake => "%".to_owned(),
-            Self::Delta => "s".to_owned(),
-            Self::Gear => "".to_owned(),
-            Self::Steering => "deg".to_owned(),
-
-            Self::Max => panic!("Can't call get_unit on TelemetryValueType::Max"),
+            Self::Rpm => "RPM",
+            Self::Speed => "km/h",
+            Self::Throttle | Self::Brake => "%",
+            Self::Delta => "s",
+            Self::Gear => "",
+            Self::Steering => "deg",
         }
     }
 
@@ -103,8 +79,6 @@ impl TelemetryValueType {
             Self::Delta => 10.0,
             Self::Gear => t.telemetry.telemetry_info[car_num].m_max_gears as f64,
             Self::Steering => 1.0,
-
-            Self::Max => panic!("Can't call get_max_value on TelemetryValueType::Max"),
         }
     }
 
@@ -112,90 +86,32 @@ impl TelemetryValueType {
         match self {
             Self::Delta => v / (self.get_max_value(t, car_num) / 2.0) + 0.5,
             Self::Steering => v / self.get_max_value(t, car_num) + 0.5,
-
-            Self::Max => panic!("Can't call get_max_value on TelemetryValueType::Max"),
             _ => v / self.get_max_value(t, car_num),
         }
     }
 
+    /// Labels for each gridline, from the top of the graph down.
     pub fn get_unit_labels(
         &self,
         telemetry: &SharedMemoryObjectOut,
         n_gridlines: i32,
         car_num: usize,
     ) -> Vec<String> {
-        let mut ret = vec![];
-        match self {
-            Self::Throttle => {
-                for i in 0..n_gridlines {
-                    let str = format!(
-                        "{} {}",
-                        self.get_max_value(telemetry, car_num) * (n_gridlines - 1 - i) as f64
-                            / (n_gridlines - 1) as f64
-                            * 100.0,
-                        self.get_unit()
-                    );
-                    ret.push(str);
-                }
-            }
-            Self::Brake => {
-                for i in 0..n_gridlines {
-                    let str = format!(
-                        "{} {}",
-                        self.get_max_value(telemetry, car_num) * (n_gridlines - 1 - i) as f64
-                            / (n_gridlines - 1) as f64
-                            * 100.0,
-                        self.get_unit()
-                    );
-                    ret.push(str);
-                }
-            }
-            Self::Delta => {
-                for i in 0..n_gridlines {
-                    let str = format!(
-                        "{} {}",
-                        self.get_max_value(telemetry, car_num) * (n_gridlines - 1 - i) as f64
-                            / (n_gridlines - 1) as f64
-                            - 5.0,
-                        self.get_unit()
-                    );
-                    ret.push(str);
-                }
-            }
-            Self::Steering => {
-                for i in 0..n_gridlines {
-                    let str = format!(
-                        "{} {}",
-                        (self.get_max_value(telemetry, car_num) * (n_gridlines - 1 - i) as f64
-                            / (n_gridlines - 1) as f64
-                            - 0.5)
-                            * 180.0,
-                        self.get_unit()
-                    );
-                    ret.push(str);
-                }
-            }
-            Self::Max => {
-                panic!("Can't call get_car_unit_labels() on GraphViewDataType::Unknown ")
-            }
-            _ => {
-                for i in 0..n_gridlines {
-                    let str = format!(
-                        "{} {}",
-                        self.get_max_value(telemetry, car_num) * (n_gridlines - 1 - i) as f64
-                            / (n_gridlines - 1) as f64,
-                        self.get_unit()
-                    );
-                    ret.push(str);
-                }
-            }
-        }
-        ret
-    }
+        let max = self.get_max_value(telemetry, car_num);
+        let unit = self.get_unit();
 
-    pub fn get_all_string() -> Vec<String> {
-        (0..TelemetryValueType::Max as usize)
-            .map(|i| TelemetryValueType::try_from(i).unwrap().to_string())
+        (0..n_gridlines)
+            .map(|i| {
+                // Fraction of the way from the bottom (0.0) to the top (1.0) of the graph.
+                let fraction = (n_gridlines - 1 - i) as f64 / (n_gridlines - 1) as f64;
+                let value = match self {
+                    Self::Throttle | Self::Brake => max * fraction * 100.0,
+                    Self::Delta => max * fraction - max / 2.0,
+                    Self::Steering => (max * fraction - 0.5) * 180.0,
+                    _ => max * fraction,
+                };
+                format!("{value} {unit}")
+            })
             .collect()
     }
 
@@ -208,16 +124,23 @@ impl TelemetryValueType {
         t.scoring.veh_scoring_info[car_num].m_lap_dist
     }
 
-    #[expect(unused)]
-    pub fn get_normalized_distance_into_lap(t: &SharedMemoryObjectOut, car_num: usize) -> f64 {
-        t.scoring.veh_scoring_info[car_num].m_lap_dist / t.scoring.scoring_info.m_lap_dist
-    }
-
     pub fn normalize_distance_into_lap(t: &SharedMemoryObjectOut, v: f64) -> f64 {
         v / t.scoring.scoring_info.m_lap_dist
     }
 
     pub fn get_pos(t: &SharedMemoryObjectOut, car_num: usize) -> TelemVect3 {
         t.telemetry.telemetry_info[car_num].m_pos
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TelemetryValueType;
+
+    #[test]
+    fn all_is_in_discriminant_order() {
+        for (i, t) in TelemetryValueType::ALL.iter().enumerate() {
+            assert_eq!(*t as usize, i);
+        }
     }
 }

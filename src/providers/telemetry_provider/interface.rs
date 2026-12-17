@@ -1,6 +1,5 @@
-use memmap2::Mmap;
 #[cfg(not(target_os = "windows"))]
-use std::fs::File;
+use memmap2::Mmap;
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::CloseHandle;
 #[cfg(target_os = "windows")]
@@ -15,42 +14,33 @@ use windows_sys::Win32::System::Memory::{
 //##################################################################################################
 const MAX_PATH: usize = 260;
 
+/// Path of the shared memory file published by SIMple Bridge on Linux.
+#[cfg(not(target_os = "windows"))]
+const LMU_SHM_PATH: &str = "/dev/shm/LMU_Data";
+/// Name of the file mapping the game publishes on Windows.
+#[cfg(target_os = "windows")]
+const LMU_SHM_NAME: &str = "LMU_Data";
+
+const SNAPSHOT_SIZE: usize = size_of::<SharedMemoryObjectOut>();
+
+/// Read-only access to the game's shared memory.
+///
+/// Every field of [`SharedMemoryObjectOut`] is a plain integer, float or byte array, so any bit
+/// pattern the game (or a torn read) leaves behind is a valid value.
 #[derive(Debug)]
 pub struct Interface {
-    pub full_mode: bool,
-    pub mmap: Mmap,
+    #[cfg(not(target_os = "windows"))]
+    mmap: Mmap,
 }
 
 impl Interface {
-    pub fn new(path: &str) -> Interface {
-        let mmap = Interface::get_mmap(path);
-
-        match mmap {
-            Some(mmap) => Self {
-                full_mode: true,
-                mmap,
-            },
-            None => Self {
-                full_mode: false,
-                mmap: Interface::mmap_fallback(),
-            },
-        }
-    }
-
-    fn mmap_fallback() -> Mmap {
-        let file = tempfile::NamedTempFile::new().unwrap().into_file();
-        file.set_len(1).unwrap();
-        unsafe { Mmap::map(&file).unwrap() }
-    }
-
+    /// Connects to the game's shared memory, or returns `None` if it isn't available.
     #[cfg(not(target_os = "windows"))]
-    fn get_mmap(path: &str) -> Option<Mmap> {
-        const EXPECTED_LEN: u64 = std::mem::size_of::<SharedMemoryObjectOut>() as u64;
-
-        let file = match File::open(path) {
-            Ok(v) => v,
+    pub fn open() -> Option<Self> {
+        let file = match std::fs::File::open(LMU_SHM_PATH) {
+            Ok(file) => file,
             Err(e) => {
-                println!("Could not open telemetry file: {e}");
+                eprintln!("Could not open telemetry file: {e}");
                 return None;
             }
         };
@@ -58,154 +48,127 @@ impl Interface {
         let len = match file.metadata() {
             Ok(m) => m.len(),
             Err(e) => {
-                println!("Could not stat telemetry file: {e}");
+                eprintln!("Could not stat telemetry file: {e}");
                 return None;
             }
         };
 
-        if len < EXPECTED_LEN {
+        if len < SNAPSHOT_SIZE as u64 {
             // writer hasn't pre-sized/written the file yet — don't mmap a short file
             return None;
         }
 
+        // SAFETY: the file is only ever read through `snapshot`, which copies it out with a
+        // plain byte copy. The writer modifying it concurrently can only produce torn values,
+        // which are still valid for the all-POD `SharedMemoryObjectOut`.
         match unsafe { Mmap::map(&file) } {
-            Ok(mmap) => Some(mmap),
+            Ok(mmap) => Some(Self { mmap }),
             Err(e) => {
-                println!("Could not mmap telemetry file: {e}");
-                println!("Switching into no telemetry mode");
+                eprintln!("Could not mmap telemetry file: {e}");
                 None
             }
         }
     }
 
+    /// Connects to the game's shared memory, or returns `None` if it isn't available.
+    ///
+    /// On Windows the mapping is reopened for every snapshot, so this only checks that the game
+    /// is publishing it right now.
     #[cfg(target_os = "windows")]
-    fn get_mmap(_path: &str) -> Option<Mmap> {
-        const LMU_SHARED_MEMORY_FILE: &str = "LMU_Data";
-
-        let layout_size = std::mem::size_of::<SharedMemoryLayout>();
-        let name_wide: Vec<u16> = LMU_SHARED_MEMORY_FILE
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-
-        unsafe {
-            let mapping_handle = OpenFileMappingW(FILE_MAP_READ, 0, name_wide.as_ptr());
-            if mapping_handle.is_null() {
-                return None;
-            }
-
-            let mapped_view = MapViewOfFile(mapping_handle, FILE_MAP_READ, 0, 0, layout_size);
-            if mapped_view.Value.is_null() {
-                CloseHandle(mapping_handle);
-                return None;
-            }
-        }
-
-        Some(Self::mmap_fallback())
+    pub fn open() -> Option<Self> {
+        Self::with_mapped_view(|_| ()).map(|()| Self {})
     }
 
+    /// Copies the current state of the shared memory to the heap.
     #[cfg(not(target_os = "windows"))]
-    pub fn update_telemetry(&self) -> Option<Box<SharedMemoryObjectOut>> {
-        let layout_size = std::mem::size_of::<SharedMemoryLayout>();
-
-        if self.mmap.len() < layout_size {
+    pub fn snapshot(&self) -> Option<Box<SharedMemoryObjectOut>> {
+        if self.mmap.len() < SNAPSHOT_SIZE {
             return None;
         }
-
-        unsafe {
-            // 1. Allocate space for the full layout directly on the HEAP
-            // This prevents the 300KB from ever touching the stack
-            let mut layout_ptr = Box::<SharedMemoryLayout>::new_uninit();
-
-            // 2. Copy directly from memory map to our heap pointer
-            std::ptr::copy_nonoverlapping(
-                self.mmap.as_ptr(),
-                layout_ptr.as_mut_ptr() as *mut u8,
-                layout_size,
-            );
-
-            // 3. Convert to initialized and return just the .data field
-            // We box the result so the 300KB stays on the heap
-            let full_layout = layout_ptr.assume_init();
-            Some(Box::new(full_layout.data))
-        }
+        // SAFETY: the mapping is at least SNAPSHOT_SIZE bytes long (checked above).
+        Some(unsafe { copy_snapshot(self.mmap.as_ptr()) })
     }
 
+    /// Copies the current state of the shared memory to the heap.
     #[cfg(target_os = "windows")]
-    pub fn update_telemetry(&self) -> Option<Box<SharedMemoryObjectOut>> {
-        const LMU_SHARED_MEMORY_FILE: &str = "LMU_Data";
+    pub fn snapshot(&self) -> Option<Box<SharedMemoryObjectOut>> {
+        // SAFETY: `with_mapped_view` only calls us with a view of SNAPSHOT_SIZE readable bytes.
+        Self::with_mapped_view(|view| unsafe { copy_snapshot(view) })
+    }
 
-        let layout_size = std::mem::size_of::<SharedMemoryLayout>();
-        let name_wide: Vec<u16> = LMU_SHARED_MEMORY_FILE
+    /// Opens the game's file mapping, maps SNAPSHOT_SIZE bytes of it, runs `f` on the view and
+    /// releases both the view and the handle again.
+    #[cfg(target_os = "windows")]
+    fn with_mapped_view<T>(f: impl FnOnce(*const u8) -> T) -> Option<T> {
+        let name_wide: Vec<u16> = LMU_SHM_NAME
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
 
+        // SAFETY: `name_wide` is NUL terminated, and every handle and view opened here is
+        // closed before returning.
         unsafe {
             let mapping_handle = OpenFileMappingW(FILE_MAP_READ, 0, name_wide.as_ptr());
             if mapping_handle.is_null() {
                 return None;
             }
 
-            let mapped_view = MapViewOfFile(mapping_handle, FILE_MAP_READ, 0, 0, layout_size);
+            let mapped_view = MapViewOfFile(mapping_handle, FILE_MAP_READ, 0, 0, SNAPSHOT_SIZE);
             if mapped_view.Value.is_null() {
                 CloseHandle(mapping_handle);
                 return None;
             }
 
-            let mut layout_ptr = Box::<SharedMemoryLayout>::new_uninit();
-            std::ptr::copy_nonoverlapping(
-                mapped_view.Value as *const u8,
-                layout_ptr.as_mut_ptr() as *mut u8,
-                layout_size,
-            );
+            let result = f(mapped_view.Value as *const u8);
 
             UnmapViewOfFile(mapped_view);
             CloseHandle(mapping_handle);
 
-            let full_layout = layout_ptr.assume_init();
-            Some(Box::new(full_layout.data))
+            Some(result)
         }
     }
 
+    /// Names and slot indices of every driver in the session.
     pub fn get_drivers(&self) -> Vec<(String, i32)> {
-        let tel = self.update_telemetry().unwrap();
+        let Some(tel) = self.snapshot() else {
+            return Vec::new();
+        };
 
-        let mut result: Vec<(String, i32)> = vec![];
-        for (i, driver) in tel.scoring.veh_scoring_info.iter().enumerate() {
-            if !i8_array32_to_string(&driver.m_driver_name).is_empty() {
-                result.push((i8_array32_to_string(&driver.m_driver_name), i as i32));
-            }
-        }
-        result
-    }
-
-    #[expect(unused)]
-    pub fn find_driver(&self, name: String) -> Option<(String, i32)> {
-        let drivers = self.get_drivers();
-
-        drivers.iter().find(|(n, _)| *n == name).cloned()
+        tel.scoring
+            .veh_scoring_info
+            .iter()
+            .enumerate()
+            .map(|(i, driver)| (c_str_to_string(&driver.m_driver_name), i as i32))
+            .filter(|(name, _)| !name.is_empty())
+            .collect()
     }
 }
 
-pub fn i8_array32_to_string(buf: &[i8; 32]) -> String {
-    let bytes: Vec<u8> = buf
-        .iter()
-        .take_while(|&&b| b != 0)
-        .map(|b| *b as u8)
-        .collect();
-
-    String::from_utf8_lossy(&bytes).to_string()
+/// Copies one `SharedMemoryObjectOut` from `src` straight into a heap allocation, so the
+/// ~320 KB struct never passes through the stack.
+///
+/// # Safety
+/// `src` must be valid for reads of `SNAPSHOT_SIZE` bytes.
+unsafe fn copy_snapshot(src: *const u8) -> Box<SharedMemoryObjectOut> {
+    let mut snapshot = Box::<SharedMemoryObjectOut>::new_uninit();
+    // SAFETY: the caller guarantees `src` is readable for SNAPSHOT_SIZE bytes, the destination
+    // is a fresh allocation of exactly that size, and every bit pattern is a valid
+    // `SharedMemoryObjectOut` because it only contains integers, floats and byte arrays.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, snapshot.as_mut_ptr().cast::<u8>(), SNAPSHOT_SIZE);
+        snapshot.assume_init()
+    }
 }
 
-pub fn i8_array64_to_string(buf: &[i8; 64]) -> String {
+/// Converts a NUL-terminated C `char` buffer to a `String`, replacing invalid UTF-8.
+pub fn c_str_to_string(buf: &[i8]) -> String {
     let bytes: Vec<u8> = buf
         .iter()
         .take_while(|&&b| b != 0)
-        .map(|b| *b as u8)
+        .map(|&b| b as u8)
         .collect();
 
-    String::from_utf8_lossy(&bytes).to_string()
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 #[repr(u32)]
@@ -228,11 +191,6 @@ pub enum SharedMemoryEvent {
     SetEnvironment,
     Ffb,
     Max,
-}
-
-#[repr(C, packed(4))]
-pub struct SharedMemoryLayout {
-    pub data: SharedMemoryObjectOut,
 }
 
 #[repr(C, packed(4))]
@@ -272,7 +230,7 @@ pub struct SharedMemoryTelemtryData {
     // Remember to check CopySharedMemoryObj still works properly when updating this struct
     pub active_vehicles: u8,
     pub player_vehicle_idx: u8,
-    pub player_has_vehicle: bool,
+    pub player_has_vehicle: u8,
     pub telemetry_info: [TelemInfoV01; 104],
 }
 
@@ -369,9 +327,9 @@ pub struct TelemInfoV01 {
     pub m_fuel: f64,
     pub m_engine_max_rpm: f64,
     pub m_scheduled_stops: u8, // unsigned char
-    pub m_overheating: bool,   // bool in C++ is usually 1 byte, matching Rust bool
-    pub m_detached: bool,
-    pub m_headlights: bool,
+    pub m_overheating: u8,     // C++ bool (1 byte); raw so that any byte value is valid
+    pub m_detached: u8,
+    pub m_headlights: u8,
     pub m_dent_severity: [u8; 8],
     pub m_last_impact_et: f64,
     pub m_last_impact_magnitude: f64,
@@ -415,10 +373,10 @@ pub struct TelemInfoV01 {
     pub m_electric_boost_water_temperature: f64,
     pub m_electric_boost_motor_state: u8,
 
-    pub m_lap_invalidated: bool,
-    pub m_abs_active: bool,
-    pub m_tc_active: bool,
-    pub m_speed_limiter_active: bool,
+    pub m_lap_invalidated: u8,
+    pub m_abs_active: u8,
+    pub m_tc_active: u8,
+    pub m_speed_limiter_active: u8,
     pub m_wiper_state: u8,
     pub m_tc: u8,
     pub m_tc_max: u8,
@@ -446,8 +404,8 @@ pub struct TelemInfoV01 {
     pub m_time_gap_place_ahead: f32,
     pub m_time_gap_place_behind: f32,
     pub m_vehicle_model: [u8; 30],
-    pub m_vehicle_class: IPVehicleClass,
-    pub m_vehicle_championship: IPVehicleChampionship,
+    pub m_vehicle_class: u8, // IPVehicleClass, kept raw: unknown values would be UB in a Rust enum
+    pub m_vehicle_championship: u8, // IPVehicleChampionship, kept raw for the same reason
 
     pub m_expansion: [u8; 20],
 
@@ -480,8 +438,8 @@ pub struct TelemWheelV01 {
     pub m_wear: f64,
     pub m_terrain_name: [i8; 16],
     pub m_surface_type: u8,
-    pub m_flat: bool,
-    pub m_detached: bool,
+    pub m_flat: u8,
+    pub m_detached: u8,
     pub m_static_undeflected_radius: u8,
 
     pub m_vertical_tire_deflection: f64,
@@ -518,10 +476,10 @@ pub struct VehicleScoringInfoV01 {
 
     pub m_num_pitstops: i16,
     pub m_num_penalties: i16,
-    pub m_is_player: bool, // bool -> 1 byte
+    pub m_is_player: u8, // C++ bool (1 byte)
 
     pub m_control: i8,
-    pub m_in_pits: bool,
+    pub m_in_pits: u8,
     pub m_place: u8, // unsigned char -> u8
     pub m_vehicle_class: [i8; 32],
 
@@ -554,9 +512,9 @@ pub struct VehicleScoringInfoV01 {
 
     pub m_pit_group: [i8; 24],
     pub m_flag: u8,
-    pub m_under_yellow: bool,
+    pub m_under_yellow: u8,
     pub m_count_lap_flag: u8,
-    pub m_in_garage_stall: bool,
+    pub m_in_garage_stall: u8,
 
     pub m_upgrade_pack: [u8; 16],
     pub m_pit_lap_dist: f32, // float -> f32
@@ -572,7 +530,7 @@ pub struct VehicleScoringInfoV01 {
 
     pub m_fuel_fraction: u8,
 
-    pub m_drs_state: bool,
+    pub m_drs_state: u8,
 
     pub m_expansion: [u8; 4],
 }
@@ -596,7 +554,7 @@ pub struct ScoringInfoV01 {
     pub m_sector_flag: [i8; 3],  // signed char[3] -> [i8; 3]
     pub m_start_light: u8,
     pub m_num_red_lights: u8,
-    pub m_in_realtime: bool, // bool -> 1 byte
+    pub m_in_realtime: u8, // C++ bool (1 byte)
     pub m_player_name: [i8; 32],
     pub m_plr_file_name: [i8; 64],
 
@@ -611,7 +569,7 @@ pub struct ScoringInfoV01 {
 
     // multiplayer
     pub m_game_mode: u8,
-    pub m_is_password_protected: bool,
+    pub m_is_password_protected: u8,
     pub m_server_port: u16,      // unsigned short -> u16
     pub m_server_public_ip: u32, // unsigned long -> u32 (C++ 'long' is 4 bytes on Windows)
     pub m_max_players: i32,      // long -> i64
@@ -641,7 +599,6 @@ mod tests {
         assert_eq!(size_of::<SharedMemoryScoringData>(), 126_832);
         assert_eq!(size_of::<SharedMemoryTelemtryData>(), 196_356);
         assert_eq!(size_of::<SharedMemoryObjectOut>(), 324_820);
-        assert_eq!(size_of::<SharedMemoryLayout>(), 324_820);
     }
 }
 
@@ -657,6 +614,22 @@ pub enum IPVehicleClass {
     PaceCar = 0x08,
     #[default]
     Unknown = 0xFF,
+}
+
+impl IPVehicleClass {
+    /// Maps the raw byte from shared memory to a class; anything unrecognised is `Unknown`.
+    pub fn from_raw(value: u8) -> Self {
+        match value {
+            0x00 => Self::Hypercar,
+            0x02 => Self::Lmp2Elms,
+            0x03 => Self::Lmp2,
+            0x04 => Self::Lmp3,
+            0x05 => Self::Gte,
+            0x06 => Self::Gt3,
+            0x08 => Self::PaceCar,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 #[repr(u8)]

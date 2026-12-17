@@ -1,7 +1,7 @@
 use crate::{
     pages::car_info::car_info_main::{CarInfo, FuelInfo, Inputs, TireInfo},
     providers::telemetry_provider::interface::{
-        IPVehicleClass, i8_array32_to_string, i8_array64_to_string,
+        IPVehicleClass, SharedMemoryObjectOut, c_str_to_string,
     },
 };
 
@@ -19,111 +19,64 @@ pub(super) struct DynDriverInfo {
 }
 
 impl CarInfo {
-    pub(super) fn get_stale_driver_info(&self) -> Result<StaleDriverInfo, String> {
-        let telemetry = *self
-            .telemetry_provider
-            .as_ref()
-            .as_ref()
-            .unwrap()
-            .get_telemetry_object();
+    pub(super) fn get_stale_driver_info(
+        &self,
+        telemetry: &SharedMemoryObjectOut,
+    ) -> Option<StaleDriverInfo> {
+        let in_game_name = self.settings_provider.in_game_name.read().unwrap();
 
-        let mut drivers: Vec<(String, usize)> = Vec::new();
+        let (index, driver) =
+            telemetry
+                .scoring
+                .veh_scoring_info
+                .iter()
+                .enumerate()
+                .find(|(_, car)| {
+                    let name = c_str_to_string(&car.m_driver_name);
+                    !name.is_empty() && name == *in_game_name
+                })?;
 
-        for (i, car) in telemetry.scoring.veh_scoring_info.iter().enumerate() {
-            let name = i8_array32_to_string(&car.m_driver_name);
-            if !name.is_empty() {
-                drivers.push((name, i));
-            }
-        }
-        let cur_driver_id;
-
-        if let Some(driver) = drivers
-            .iter()
-            .find(|(name, _)| name == &*self.settings_provider.in_game_name.read().unwrap())
-        {
-            cur_driver_id = driver.1
-        } else {
-            return Err("Driver not found".to_owned());
-        }
-
-        let name =
-            i8_array32_to_string(&telemetry.scoring.veh_scoring_info[cur_driver_id].m_driver_name);
-        let car =
-            i8_array64_to_string(&telemetry.scoring.veh_scoring_info[cur_driver_id].m_vehicle_name);
-        let car_class = telemetry.telemetry.telemetry_info[cur_driver_id].m_vehicle_class;
-
-        Ok(StaleDriverInfo {
-            name,
-            car,
-            car_class,
-            index: cur_driver_id,
+        Some(StaleDriverInfo {
+            name: c_str_to_string(&driver.m_driver_name),
+            car: c_str_to_string(&driver.m_vehicle_name),
+            car_class: IPVehicleClass::from_raw(
+                telemetry.telemetry.telemetry_info[index].m_vehicle_class,
+            ),
+            index,
         })
     }
 
-    pub(super) fn get_dyn_driver_info(&self) -> DynDriverInfo {
-        let telemetry = self
-            .telemetry_provider
-            .as_ref()
-            .as_ref()
-            .unwrap()
-            .get_telemetry_object();
+    pub(super) fn get_dyn_driver_info(&self, telemetry: &SharedMemoryObjectOut) -> DynDriverInfo {
+        const KELVIN_OFFSET: f64 = 273.15;
+        let info = &telemetry.telemetry.telemetry_info[self.driver_index];
+        // Copy out of the packed struct instead of borrowing its (unaligned) fields.
+        let wheels = info.m_wheel;
 
-        let wheels = &telemetry.telemetry.telemetry_info[self.driver_index].m_wheel;
-        let wheel0 = wheels[0];
-        let wheel1 = wheels[1];
-        let wheel2 = wheels[2];
-        let wheel3 = wheels[3];
+        let tires = wheels.map(|wheel| {
+            let inner_temps = wheel.m_tire_inner_layer_temperature;
+            let outer_temps = wheel.m_temperature;
+            TireInfo {
+                health_percent: wheel.m_wear as f32,
+                inside_temp: (inner_temps.iter().sum::<f64>() / 3.0 - KELVIN_OFFSET) as f32,
+                outside_temp: (outer_temps.iter().sum::<f64>() / 3.0 - KELVIN_OFFSET) as f32,
+                brake_temp: (wheel.m_brake_temp - KELVIN_OFFSET) as f32,
+            }
+        });
 
-        let inner_temp0 = wheel0.m_tire_inner_layer_temperature;
-        let outside_temp0 = wheel0.m_temperature;
-        let inner_temp1 = wheel1.m_tire_inner_layer_temperature;
-        let outside_temp1 = wheel1.m_temperature;
-        let inner_temp2 = wheel2.m_tire_inner_layer_temperature;
-        let outside_temp2 = wheel2.m_temperature;
-        let inner_temp3 = wheel3.m_tire_inner_layer_temperature;
-        let outside_temp3 = wheel3.m_temperature;
-
-        let tires = [
-            TireInfo {
-                health_percent: wheel0.m_wear as f32,
-                inside_temp: (inner_temp0.iter().sum::<f64>() / 3.0 - 273.15) as f32,
-                outside_temp: (outside_temp0.iter().sum::<f64>() / 3.0 - 273.15) as f32,
-                brake_temp: (wheel0.m_brake_temp - 273.15) as f32,
-            },
-            TireInfo {
-                health_percent: wheel1.m_wear as f32,
-                inside_temp: (inner_temp1.iter().sum::<f64>() / 3.0 - 273.15) as f32,
-                outside_temp: (outside_temp1.iter().sum::<f64>() / 3.0 - 273.15) as f32,
-                brake_temp: (wheel1.m_brake_temp - 273.15) as f32,
-            },
-            TireInfo {
-                health_percent: wheel2.m_wear as f32,
-                inside_temp: (inner_temp2.iter().sum::<f64>() / 3.0 - 273.15) as f32,
-                outside_temp: (outside_temp2.iter().sum::<f64>() / 3.0 - 273.15) as f32,
-                brake_temp: (wheel2.m_brake_temp - 273.15) as f32,
-            },
-            TireInfo {
-                health_percent: wheel3.m_wear as f32,
-                inside_temp: (inner_temp3.iter().sum::<f64>() / 3.0 - 273.15) as f32,
-                outside_temp: (outside_temp3.iter().sum::<f64>() / 3.0 - 273.15) as f32,
-                brake_temp: (wheel3.m_brake_temp - 273.15) as f32,
-            },
-        ];
         let fuel = FuelInfo {
-            fuel_percent: (telemetry.telemetry.telemetry_info[self.driver_index].m_fuel
-                / telemetry.telemetry.telemetry_info[self.driver_index].m_fuel_capacity)
-                as f32,
-            fuel_liters: telemetry.telemetry.telemetry_info[self.driver_index].m_fuel as f32,
-            virt_eng_percent: telemetry.telemetry.telemetry_info[self.driver_index]
-                .m_virtual_energy,
+            fuel_percent: if info.m_fuel_capacity > 0.0 {
+                (info.m_fuel / info.m_fuel_capacity) as f32
+            } else {
+                0.0
+            },
+            fuel_liters: info.m_fuel as f32,
+            virt_eng_percent: info.m_virtual_energy,
         };
 
         let inputs = Inputs {
-            throttle: telemetry.telemetry.telemetry_info[self.driver_index].m_unfiltered_throttle
-                as f32,
-            brake: telemetry.telemetry.telemetry_info[self.driver_index].m_unfiltered_brake as f32,
-            steering: telemetry.telemetry.telemetry_info[self.driver_index].m_unfiltered_steering
-                as f32,
+            throttle: info.m_unfiltered_throttle as f32,
+            brake: info.m_unfiltered_brake as f32,
+            steering: info.m_unfiltered_steering as f32,
         };
 
         DynDriverInfo {
@@ -134,8 +87,17 @@ impl CarInfo {
     }
 
     pub(super) fn update(&mut self) {
+        let Some(telemetry) = self
+            .telemetry_provider
+            .as_ref()
+            .as_ref()
+            .and_then(|provider| provider.snapshot())
+        else {
+            return;
+        };
+
         if self.name.is_empty()
-            && let Ok(info) = self.get_stale_driver_info()
+            && let Some(info) = self.get_stale_driver_info(&telemetry)
         {
             self.name = info.name;
             self.car = info.car;
@@ -144,7 +106,7 @@ impl CarInfo {
         }
 
         if !self.name.is_empty() {
-            let dyn_driver_info = self.get_dyn_driver_info();
+            let dyn_driver_info = self.get_dyn_driver_info(&telemetry);
             self.tires = dyn_driver_info.tires;
             self.fuel_info = dyn_driver_info.fuel;
             self.inputs = dyn_driver_info.inputs;
