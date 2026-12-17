@@ -1,4 +1,4 @@
-use crate::pages::settings::settings_main::SettingsPage;
+use crate::{pages::settings::settings_main::SettingsPage, providers::settings_provider::PngBytes};
 use eframe::egui::*;
 
 impl SettingsPage {
@@ -20,7 +20,7 @@ impl SettingsPage {
             eprintln!("Failed to encode pfp");
             return;
         }
-        *self.settings_provider.pfp_bytes.write().unwrap() = Some(png.into_inner());
+        *self.settings_provider.pfp_bytes.write().unwrap() = Some(PngBytes(png.into_inner()));
 
         // build gpu texture
         let size = [img.width() as usize, img.height() as usize];
@@ -34,7 +34,7 @@ impl SettingsPage {
         if self.settings_provider.pfp_texture.read().unwrap().is_none() {
             let bytes = self.settings_provider.pfp_bytes.read().unwrap().clone();
 
-            if let Some(bytes) = bytes {
+            if let Some(PngBytes(bytes)) = bytes {
                 self.load_pfp(ctx, &bytes);
             }
         }
