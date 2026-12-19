@@ -1,0 +1,8 @@
+.git/
+.vscode/
+.github/
+packaging/.cargo-packager/
+dist/
+src-legacy/
+target/
+Cargo.lock
