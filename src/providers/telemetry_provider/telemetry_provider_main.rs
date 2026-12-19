@@ -1,6 +1,8 @@
 use std::{
     fs,
-    path::PathBuf,
+    io::{BufWriter, Write},
+    mem,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -11,293 +13,249 @@ use std::{
 
 use chrono::Local;
 
-use crate::{
-    TOKIO,
-    providers::{
-        settings_provider::SettingsProvider,
-        telemetry_provider::{
-            interface::{
-                IPVehicleClass, Interface, SharedMemoryObjectOut, TelemVect3, i8_array32_to_string,
-                i8_array64_to_string,
-            },
-            telemetry_value_type::TelemetryValueType,
+use crate::providers::{
+    settings_provider::SettingsProvider,
+    telemetry_provider::{
+        interface::{
+            IPVehicleClass, Interface, SharedMemoryObjectOut, TelemVect3, c_str_to_string,
         },
+        telemetry_value_type::TelemetryValueType,
     },
 };
 
+/// Number of vehicle slots in the shared memory.
+pub const MAX_CARS: usize = 104;
+
+/// How often the shared memory is sampled (~60 Hz).
+const POLL_INTERVAL: Duration = Duration::from_millis(16);
+
+/// How long to wait after a lap ends before the game has published its lap time.
+const LAPTIME_SETTLE_DELAY: Duration = Duration::from_millis(100);
+
+pub type Laps = Arc<Mutex<[Lap; MAX_CARS]>>;
+
 #[derive(Debug)]
-#[expect(unused)]
 pub struct Telemetry {
-    pub cur_lap: Arc<Mutex<[Lap; 104]>>,
-    pub last_lap: Arc<Mutex<[Lap; 104]>>,
-    pub best_lap: Arc<Mutex<[Lap; 104]>>,
-    pub cur_lap_nums: Arc<Mutex<[i32; 104]>>,
-    telemetry: Arc<Mutex<Interface>>,
+    pub cur_lap: Laps,
+    pub best_lap: Laps,
+    interface: Arc<Interface>,
     running: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
-    settings_provider: Arc<SettingsProvider>,
 }
 
 #[derive(Default, Clone, Debug)]
 pub struct Lap {
-    pub datapoints: [Vec<f32>; TelemetryValueType::Max as usize],
+    pub datapoints: [Vec<f32>; TelemetryValueType::COUNT],
     pub distances: Vec<f32>,
     pub positions: Vec<TelemVect3>,
     pub times: Vec<f32>,
     pub laptime: Option<f32>,
 }
 
+/// One sample of a single car.
+struct Sample {
+    values: [f64; TelemetryValueType::COUNT],
+    distance: f64,
+    position: TelemVect3,
+    time: f64,
+}
+
+impl Sample {
+    fn read(t: &SharedMemoryObjectOut, car: usize) -> Self {
+        Self {
+            values: TelemetryValueType::ALL.map(|value_type| value_type.get_value(t, car)),
+            distance: TelemetryValueType::get_distance_into_lap(t, car),
+            position: TelemetryValueType::get_pos(t, car),
+            time: TelemetryValueType::get_time_into_lap(t, car),
+        }
+    }
+}
+
 impl Lap {
-    fn push_sample(
-        &mut self,
-        datapoints: &[f64; TelemetryValueType::Max as usize],
-        distance: f64,
-        position: TelemVect3,
-        time: f64,
-    ) {
-        const MAX_SAMPLES: usize = 21600;
+    /// Cap on samples kept per lap: 6 minutes at ~60 Hz.
+    const MAX_SAMPLES: usize = 21_600;
+    /// Samples dropped at once when the cap is reached, so the buffers are shifted once every
+    /// ~10 s instead of on every sample.
+    const TRIM_CHUNK: usize = 600;
 
-        if self.distances.len() >= MAX_SAMPLES {
+    fn push_sample(&mut self, sample: &Sample) {
+        if self.distances.len() >= Self::MAX_SAMPLES {
+            // All buffers are pushed in lockstep, so they have the same length.
+            let n = Self::TRIM_CHUNK;
             for values in &mut self.datapoints {
-                values.remove(0);
+                values.drain(..n);
             }
-            self.distances.remove(0);
-            self.positions.remove(0);
-            self.times.remove(0);
+            self.distances.drain(..n);
+            self.positions.drain(..n);
+            self.times.drain(..n);
         }
 
-        for (values, datapoint) in self.datapoints.iter_mut().zip(datapoints) {
-            values.push(*datapoint as f32);
+        for (values, value) in self.datapoints.iter_mut().zip(sample.values) {
+            values.push(value as f32);
         }
-        self.distances.push(distance as f32);
-        self.positions.push(position);
-        self.times.push(time as f32);
+        self.distances.push(sample.distance as f32);
+        self.positions.push(sample.position);
+        self.times.push(sample.time as f32);
     }
 }
 
 impl Telemetry {
-    pub fn new(path: PathBuf, settings_provider: Arc<SettingsProvider>) -> Result<Self, String> {
-        let telemetry = Arc::new(Mutex::new(Interface::new(&path.to_string_lossy())));
+    /// Connects to the game and starts sampling it on a background thread.
+    pub fn new(settings_provider: Arc<SettingsProvider>) -> Result<Self, String> {
+        let interface = Arc::new(
+            Interface::open().ok_or("Could not start telemetry. Check if the game is running!")?,
+        );
 
-        if !telemetry.lock().unwrap().full_mode {
-            return Err("Could not start telemetry. Check if the game is running!".to_owned());
-        }
-
-        let cur_lap = Arc::new(Mutex::new(std::array::from_fn(|_| Lap::default())));
-        let last_lap = Arc::new(Mutex::new(std::array::from_fn(|_| Lap::default())));
-        let best_lap = Arc::new(Mutex::new(std::array::from_fn(|_| Lap::default())));
-        let cur_lap_nums = Arc::new(Mutex::new(std::array::from_fn(|_| 0)));
+        let cur_lap: Laps = Arc::new(Mutex::new(std::array::from_fn(|_| Lap::default())));
+        let best_lap: Laps = Arc::new(Mutex::new(std::array::from_fn(|_| Lap::default())));
         let running = Arc::new(AtomicBool::new(true));
 
-        let thread_best_lap = Arc::clone(&best_lap);
-        let thread_settings_provider = Arc::clone(&settings_provider);
-        let thread_telemetry = Arc::clone(&telemetry);
-        let thread_cur_lap = Arc::clone(&cur_lap);
-        let thread_last_lap = Arc::clone(&last_lap);
-        let thread_cur_lap_nums = Arc::clone(&cur_lap_nums);
+        let poller = Poller {
+            interface: Arc::clone(&interface),
+            settings_provider,
+            cur_lap: Arc::clone(&cur_lap),
+            best_lap: Arc::clone(&best_lap),
+            lap_numbers: [0; MAX_CARS],
+        };
         let thread_running = Arc::clone(&running);
 
-        let handle = thread::spawn(move || {
-            while thread_running.load(Ordering::Relaxed) {
-                let new_data = get_telemetry(
-                    &thread_telemetry.lock().unwrap(),
-                    *thread_cur_lap_nums.lock().unwrap(),
-                );
-
-                for ((j, driver), data) in thread_cur_lap
-                    .lock()
-                    .unwrap()
-                    .iter_mut()
-                    .enumerate()
-                    .zip(new_data.iter())
-                {
-                    if let Some(new_lap) = data.1 {
-                        thread_last_lap.lock().unwrap()[j] = driver.clone();
-                        thread_cur_lap_nums.lock().unwrap()[j] = new_lap;
-                        if (*thread_settings_provider.log_all_cars.read().unwrap()
-                            || i8_array32_to_string(
-                                &thread_telemetry
-                                    .lock()
-                                    .unwrap()
-                                    .update_telemetry()
-                                    .unwrap()
-                                    .scoring
-                                    .veh_scoring_info[j]
-                                    .m_driver_name,
-                            ) == *thread_settings_provider.in_game_name.read().unwrap())
-                            && *thread_settings_provider.record_laps.read().unwrap()
-                        {
-                            #[cfg(not(target_os = "windows"))]
-                            let path = thread_settings_provider
-                                .record_save_path
-                                .read()
-                                .unwrap()
-                                .clone()
-                                + "/";
-                            #[cfg(target_os = "windows")]
-                            let path = thread_settings_provider
-                                .record_save_path
-                                .read()
-                                .unwrap()
-                                .clone()
-                                + "\\";
-
-                            TOKIO.get().expect("tokio runtime not initialised").spawn(
-                                set_laptime_best_and_save(
-                                    Arc::clone(&thread_last_lap),
-                                    Arc::clone(&thread_best_lap),
-                                    "/dev/shm/LMU_Data", // We
-                                    // just make a new interface here because it's inexpensive and would
-                                    // cause deadlocks if we didn't
-                                    j,
-                                    path,
-                                ),
-                            );
-                        } else {
-                            TOKIO.get().expect("tokio runtime not initialised").spawn(
-                                set_laptime_and_best(
-                                    Arc::clone(&thread_last_lap),
-                                    Arc::clone(&thread_best_lap),
-                                    "/dev/shm/LMU_Data",
-                                    j,
-                                ),
-                            );
-                        }
-                        for logged_value in driver.datapoints.iter_mut() {
-                            logged_value.clear();
-                        }
-                        driver.positions.clear();
-                        driver.distances.clear();
-                        driver.times.clear();
-                        driver.laptime = None;
-                    }
-                    driver.push_sample(&data.0, data.2, data.3, data.4);
-                }
-                thread::sleep(Duration::from_millis(16));
-            }
-        });
+        let handle = thread::Builder::new()
+            .name("telemetry-poller".to_owned())
+            .spawn(move || poller.run(&thread_running))
+            .map_err(|e| format!("Could not start the telemetry thread: {e}"))?;
 
         Ok(Self {
             cur_lap,
-            last_lap,
             best_lap,
+            interface,
             running,
             handle: Some(handle),
-            cur_lap_nums,
-            telemetry,
-            settings_provider,
         })
     }
 
     pub fn get_drivers(&self) -> Vec<(String, i32)> {
-        self.telemetry.lock().unwrap().get_drivers()
+        self.interface.get_drivers()
     }
 
-    pub fn get_telemetry_object(&self) -> Box<SharedMemoryObjectOut> {
-        self.telemetry.lock().unwrap().update_telemetry().unwrap()
+    /// A copy of the current shared memory, or `None` if the game stopped publishing it.
+    pub fn snapshot(&self) -> Option<Box<SharedMemoryObjectOut>> {
+        self.interface.snapshot()
     }
 }
 
-type NewData = [(
-    [f64; TelemetryValueType::Max as usize],
-    Option<i32>,
-    f64,
-    TelemVect3,
-    f64,
-); 104];
-
-/// Returns A new DP for each of the arrays and an optional lap number if it has changed
-fn get_telemetry(t: &Interface, cur_laps: [i32; 104]) -> NewData {
-    let cur_data = t.update_telemetry().unwrap();
-
-    let mut ret: NewData = std::array::from_fn(|_| {
-        (
-            std::array::from_fn(|_| 0.0),
-            None,
-            0.0,
-            TelemVect3::default(),
-            0.0,
-        )
-    });
-    for j in 0..104 {
-        let new_lap_num = cur_data.telemetry.telemetry_info[j].m_lap_number;
-        if cur_laps[j] != new_lap_num
-            && TelemetryValueType::get_distance_into_lap(&cur_data, j) < 100.0
-        {
-            ret[j].1 = Some(new_lap_num);
+impl Drop for Telemetry {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
-
-        #[expect(clippy::needless_range_loop)]
-        for i in 0..TelemetryValueType::Max as usize {
-            let tel_type = TelemetryValueType::try_from(i).unwrap();
-            ret[j].0[i] = tel_type.get_value(&cur_data, j);
-        }
-        ret[j].2 = TelemetryValueType::get_distance_into_lap(&cur_data, j);
-        ret[j].3 = TelemetryValueType::get_pos(&cur_data, j);
-        ret[j].4 = TelemetryValueType::get_time_into_lap(&cur_data, j);
     }
-    ret
 }
 
-async fn set_laptime_best_and_save(
-    last_lap: Arc<Mutex<[Lap; 104]>>,
-    best_lap: Arc<Mutex<[Lap; 104]>>,
-    interface_path: &str,
-    car_num: usize,
-    save_path: String,
+/// State owned by the background sampling thread.
+struct Poller {
+    interface: Arc<Interface>,
+    settings_provider: Arc<SettingsProvider>,
+    cur_lap: Laps,
+    best_lap: Laps,
+    /// Last lap number seen for each car.
+    lap_numbers: [i32; MAX_CARS],
+}
+
+impl Poller {
+    fn run(mut self, running: &AtomicBool) {
+        while running.load(Ordering::Relaxed) {
+            // The game may have closed; keep polling so we pick it up again when it returns.
+            if let Some(snapshot) = self.interface.snapshot() {
+                self.tick(&snapshot);
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    fn tick(&mut self, snapshot: &SharedMemoryObjectOut) {
+        let mut cur_lap = self.cur_lap.lock().unwrap();
+
+        for car in 0..MAX_CARS {
+            let driver = &snapshot.scoring.veh_scoring_info[car];
+            // Empty slots have no driver name; skip them so they don't record (and eventually
+            // shift) a full buffer of zeros every tick.
+            if driver.m_driver_name[0] == 0 {
+                continue;
+            }
+
+            let lap_number = snapshot.telemetry.telemetry_info[car].m_lap_number;
+            let distance = TelemetryValueType::get_distance_into_lap(snapshot, car);
+
+            if self.lap_numbers[car] != lap_number && distance < 100.0 {
+                self.lap_numbers[car] = lap_number;
+                let finished = mem::take(&mut cur_lap[car]);
+                self.spawn_lap_finisher(finished, car, &c_str_to_string(&driver.m_driver_name));
+            }
+
+            cur_lap[car].push_sample(&Sample::read(snapshot, car));
+        }
+    }
+
+    /// Hands a completed lap to a short-lived thread that waits for the game to publish its lap
+    /// time, then saves it (if enabled) and updates the best lap.
+    fn spawn_lap_finisher(&self, lap: Lap, car: usize, driver_name: &str) {
+        let settings = &self.settings_provider;
+        let should_save = *settings.record_laps.read().unwrap()
+            && (*settings.log_all_cars.read().unwrap()
+                || driver_name == *settings.in_game_name.read().unwrap());
+        let save_dir = should_save
+            .then(|| PathBuf::from(&*settings.record_save_path.read().unwrap()))
+            .filter(|dir| !dir.as_os_str().is_empty());
+
+        let interface = Arc::clone(&self.interface);
+        let best_lap = Arc::clone(&self.best_lap);
+
+        let spawned = thread::Builder::new()
+            .name("lap-finisher".to_owned())
+            .spawn(move || finish_lap(lap, car, &interface, &best_lap, save_dir.as_deref()));
+        if let Err(e) = spawned {
+            eprintln!("Could not process the finished lap: {e}");
+        }
+    }
+}
+
+fn finish_lap(
+    mut lap: Lap,
+    car: usize,
+    interface: &Interface,
+    best_lap: &Mutex<[Lap; MAX_CARS]>,
+    save_dir: Option<&Path>,
 ) {
-    let interface = Interface::new(interface_path);
-    set_laptime(last_lap.clone(), &interface, car_num).await;
-    set_best(best_lap, last_lap.clone(), car_num).await;
-    save(last_lap, &interface, car_num, save_path).await;
-}
+    thread::sleep(LAPTIME_SETTLE_DELAY);
 
-async fn set_laptime_and_best(
-    last_lap: Arc<Mutex<[Lap; 104]>>,
-    best_lap: Arc<Mutex<[Lap; 104]>>,
-    interface_path: &str,
-    car_num: usize,
-) {
-    let interface = Interface::new(interface_path);
-    set_laptime(last_lap.clone(), &interface, car_num).await;
-    set_best(best_lap, last_lap, car_num).await;
-}
+    let Some(snapshot) = interface.snapshot() else {
+        return;
+    };
+    lap.laptime = Some(snapshot.scoring.veh_scoring_info[car].m_last_lap_time as f32);
 
-async fn set_best(
-    best_lap: Arc<Mutex<[Lap; 104]>>,
-    last_lap: Arc<Mutex<[Lap; 104]>>,
-    car_num: usize,
-) {
-    let mut best_lap_guard = best_lap.lock().unwrap();
-    let last_lap_guard = last_lap.lock().unwrap();
-    if let Some(best_laptime) = best_lap_guard[car_num].laptime {
-        if let Some(last_laptime) = last_lap_guard[car_num].laptime
-            && best_laptime > last_laptime
-        {
-            best_lap_guard[car_num] = last_lap_guard[car_num].clone();
-        }
-    } else {
-        if let Some(last_laptime) = last_lap_guard[car_num].laptime
-            && last_laptime > 0.0
-        {
-            best_lap_guard[car_num] = last_lap_guard[car_num].clone();
-        }
+    if let Some(dir) = save_dir
+        && let Err(e) = save(&lap, &snapshot, car, dir)
+    {
+        eprintln!("Could not save lap: {e}");
     }
+
+    set_best(best_lap, car, lap);
 }
 
-async fn set_laptime(last_lap: Arc<Mutex<[Lap; 104]>>, interface: &Interface, car_num: usize) {
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let laptime = {
-        interface
-            .update_telemetry()
-            .unwrap()
-            .scoring
-            .veh_scoring_info[car_num]
-            .m_last_lap_time as f32
+fn set_best(best_lap: &Mutex<[Lap; MAX_CARS]>, car: usize, lap: Lap) {
+    // The game reports a non-positive time for laps without a valid time.
+    let Some(laptime) = lap.laptime.filter(|t| *t > 0.0) else {
+        return;
     };
 
-    last_lap.lock().unwrap()[car_num].laptime = Some(laptime);
+    let mut best_lap = best_lap.lock().unwrap();
+    let is_new_best = best_lap[car]
+        .laptime
+        .is_none_or(|best_laptime| laptime < best_laptime);
+    if is_new_best {
+        best_lap[car] = lap;
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -312,54 +270,178 @@ pub struct SaveData {
     pub times: Vec<f32>,
     pub lap_time: f32,
     // Conditions
-    pub lap_data: [Vec<f32>; TelemetryValueType::Max as usize],
+    pub lap_data: [Vec<f32>; TelemetryValueType::COUNT],
 }
 
-async fn save(lap: Arc<Mutex<[Lap; 104]>>, interface: &Interface, car_num: usize, path: String) {
-    let time = Local::now().format("%d-%m-%Y-%H-%M-%S").to_string();
-    let telemetry = interface.update_telemetry().unwrap();
-
-    let track = i8_array64_to_string(&telemetry.scoring.scoring_info.m_track_name);
-    let car = i8_array64_to_string(&telemetry.scoring.veh_scoring_info[car_num].m_vehicle_name);
-    let car_class = telemetry.telemetry.telemetry_info[car_num].m_vehicle_class;
-    let driver_name =
-        i8_array32_to_string(&telemetry.scoring.veh_scoring_info[car_num].m_driver_name);
-
-    let to_save_lap: Lap;
-    {
-        to_save_lap = lap.lock().unwrap()[car_num].clone();
+impl SaveData {
+    /// Reads a lap saved by [`save`]. Logs and returns `None` if the file can't be read or
+    /// isn't a valid lap file.
+    pub fn load(path: &Path) -> Option<Self> {
+        let parsed = fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()));
+        match parsed {
+            Ok(save_data) => Some(save_data),
+            Err(e) => {
+                eprintln!("Could not load lap file {}: {e}", path.display());
+                None
+            }
+        }
     }
-    let save_data = SaveData {
-        distances: to_save_lap.distances,
-        positions: to_save_lap.positions,
-        times: to_save_lap.times,
-        date: time,
-        track: track.clone(),
-        driver_name: driver_name.clone(),
-        car,
+}
+
+/// Borrowed twin of [`SaveData`] for writing a lap without cloning its buffers.
+/// Field names and order must stay identical to `SaveData`.
+#[derive(serde::Serialize)]
+struct SaveDataRef<'a> {
+    date: &'a str,
+    track: &'a str,
+    driver_name: &'a str,
+    car: &'a str,
+    car_class: IPVehicleClass,
+    distances: &'a [f32],
+    positions: &'a [TelemVect3],
+    times: &'a [f32],
+    lap_time: f32,
+    lap_data: &'a [Vec<f32>; TelemetryValueType::COUNT],
+}
+
+/// Writes `lap` to `dir` as JSON if it is a complete lap worth keeping.
+fn save(
+    lap: &Lap,
+    telemetry: &SharedMemoryObjectOut,
+    car: usize,
+    dir: &Path,
+) -> std::io::Result<()> {
+    let Some(lap_time) = lap.laptime.filter(|t| *t > 0.0) else {
+        return Ok(());
+    };
+    // The recording must start near the line (not mid-lap) and last at least a second.
+    let starts_near_line = lap.distances.first().is_some_and(|&d| {
+        TelemetryValueType::normalize_distance_into_lap(telemetry, d as f64) < 0.5
+    });
+    if !starts_near_line || lap.datapoints[0].len() <= 60 {
+        return Ok(());
+    }
+
+    let track = c_str_to_string(&telemetry.scoring.scoring_info.m_track_name);
+    let car_name = c_str_to_string(&telemetry.scoring.veh_scoring_info[car].m_vehicle_name);
+    let driver_name = c_str_to_string(&telemetry.scoring.veh_scoring_info[car].m_driver_name);
+    let car_class =
+        IPVehicleClass::from_raw(telemetry.telemetry.telemetry_info[car].m_vehicle_class);
+
+    let now = Local::now();
+    let date = now.format("%d-%m-%Y-%H-%M-%S").to_string();
+    // No ':' in the file name: it is not allowed in Windows file names.
+    let file_name = format!(
+        "{}-{}-{}.json",
+        sanitize_file_name(&track),
+        now.format("%d.%m.%Y %H-%M-%S"),
+        sanitize_file_name(&driver_name),
+    );
+
+    let save_data = SaveDataRef {
+        date: &date,
+        track: &track,
+        driver_name: &driver_name,
+        car: &car_name,
         car_class,
-        lap_time: to_save_lap.laptime.unwrap_or(-1.0), // -1.0 fails the save check down
-        // the line
-        lap_data: to_save_lap.datapoints,
+        distances: &lap.distances,
+        positions: &lap.positions,
+        times: &lap.times,
+        lap_time,
+        lap_data: &lap.datapoints,
     };
 
-    if save_data.lap_time > 0.0
-        && TelemetryValueType::normalize_distance_into_lap(
-            &telemetry,
-            *save_data.distances.first().unwrap() as f64,
-        ) < 0.5
-        && save_data.lap_data[0].len() > 60
-    // have recorded at least a second
-    {
-        fs::write(
-            path + &track
-                + "-"
-                + &Local::now().format("%d.%m.%Y %H:%M:%S").to_string()
-                + "-"
-                + &driver_name
-                + ".json",
-            serde_json::to_string(&save_data).unwrap(),
-        )
-        .unwrap();
+    let mut writer = BufWriter::new(fs::File::create(dir.join(file_name))?);
+    serde_json::to_writer(&mut writer, &save_data)?;
+    writer.flush()
+}
+
+/// Replaces characters that are not allowed in file names on Windows or Linux, so track and
+/// driver names can't produce an invalid path or escape the save folder.
+fn sanitize_file_name(name: &str) -> String {
+    let sanitized: String = name
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    // Windows silently strips trailing dots and spaces.
+    sanitized.trim_end_matches(['.', ' ']).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_file_name_removes_path_and_reserved_characters() {
+        assert_eq!(sanitize_file_name("Le Mans"), "Le Mans");
+        assert_eq!(sanitize_file_name("../evil/name"), ".._evil_name");
+        assert_eq!(sanitize_file_name("a:b*c?\"d\""), "a_b_c__d_");
+        assert_eq!(sanitize_file_name("trailing. "), "trailing");
+    }
+
+    #[test]
+    fn save_data_ref_serializes_like_save_data() {
+        let lap = Lap {
+            distances: vec![1.0, 2.0],
+            positions: vec![TelemVect3::default(); 2],
+            times: vec![0.1, 0.2],
+            ..Default::default()
+        };
+        let owned = SaveData {
+            date: "d".into(),
+            track: "t".into(),
+            driver_name: "n".into(),
+            car: "c".into(),
+            car_class: IPVehicleClass::Gt3,
+            distances: lap.distances.clone(),
+            positions: lap.positions.clone(),
+            times: lap.times.clone(),
+            lap_time: 90.0,
+            lap_data: lap.datapoints.clone(),
+        };
+        let borrowed = SaveDataRef {
+            date: "d",
+            track: "t",
+            driver_name: "n",
+            car: "c",
+            car_class: IPVehicleClass::Gt3,
+            distances: &lap.distances,
+            positions: &lap.positions,
+            times: &lap.times,
+            lap_time: 90.0,
+            lap_data: &lap.datapoints,
+        };
+        assert_eq!(
+            serde_json::to_string(&owned).unwrap(),
+            serde_json::to_string(&borrowed).unwrap()
+        );
+    }
+
+    #[test]
+    fn push_sample_trims_in_chunks_at_capacity() {
+        let mut lap = Lap::default();
+        let sample = Sample {
+            values: [0.0; TelemetryValueType::COUNT],
+            distance: 0.0,
+            position: TelemVect3::default(),
+            time: 0.0,
+        };
+        for _ in 0..Lap::MAX_SAMPLES {
+            lap.push_sample(&sample);
+        }
+        assert_eq!(lap.distances.len(), Lap::MAX_SAMPLES);
+        lap.push_sample(&sample);
+        assert_eq!(lap.distances.len(), Lap::MAX_SAMPLES - Lap::TRIM_CHUNK + 1);
+        assert!(
+            lap.datapoints
+                .iter()
+                .all(|v| v.len() == lap.distances.len())
+        );
     }
 }

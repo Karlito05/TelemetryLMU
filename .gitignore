@@ -1,0 +1,6 @@
+.git/
+.vscode/
+packaging/.cargo-packager/
+dist/
+src-legacy/
+target/

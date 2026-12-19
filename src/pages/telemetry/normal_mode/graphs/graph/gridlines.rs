@@ -15,8 +15,8 @@ pub(super) fn draw_gridlines(
     let spacing = size.y / (n_gridlines as f32 - 1.0);
     let width = size.x;
 
-    for i in 0..n_gridlines {
-        let y = (i) as f32 * spacing;
+    for (i, label) in labels.iter().enumerate().take(n_gridlines.max(0) as usize) {
+        let y = i as f32 * spacing;
         dashed_line(
             painter,
             pos2(pos.x, y + pos.y + margins / 2.0),
@@ -29,7 +29,7 @@ pub(super) fn draw_gridlines(
         painter.text(
             pos2(pos.x + 2.0, y + pos.y + margins / 2.0 - 5.0),
             Align2::LEFT_BOTTOM,
-            labels[i as usize].clone(),
+            label,
             FontId::new(12.0, FontFamily::default()),
             Color32::from_white_alpha(127),
         );

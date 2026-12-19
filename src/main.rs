@@ -8,20 +8,11 @@ mod utils;
 
 use eframe::egui::*;
 use egui_phosphor_icons::add_fonts;
-use std::sync::OnceLock;
 
 use crate::app::App;
 
-pub static TOKIO: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-
 fn main() -> eframe::Result {
-    //env_logger::init(); // Log to stderr (if you run with `RUST_LOG=debug`).
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("failed to build tokio runtime");
-    let _ = TOKIO.set(rt);
+    env_logger::init(); // Log to stderr (if you run with `RUST_LOG=debug`).
 
     let icon =
         eframe::icon_data::from_png_bytes(include_bytes!("../packaging/app_icons/32x32.png"))
@@ -41,10 +32,10 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
 
-            cc.egui_ctx
-                .all_styles_mut(|style| style.visuals.panel_fill = Color32::from_rgb(15, 15, 15));
-            cc.egui_ctx
-                .all_styles_mut(|s| s.visuals.window_fill = Color32::from_rgb(22, 23, 28));
+            cc.egui_ctx.all_styles_mut(|style| {
+                style.visuals.panel_fill = Color32::from_rgb(15, 15, 15);
+                style.visuals.window_fill = Color32::from_rgb(22, 23, 28);
+            });
 
             let mut fonts = FontDefinitions::default();
             add_font(

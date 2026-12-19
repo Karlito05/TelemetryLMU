@@ -1,12 +1,10 @@
 use eframe::egui::*;
 
-use crate::{
-    pages::telemetry::{
-        normal_mode::graphs::graph::graph_main::graph,
-        telemetry_main::{DynGraphData, Lap, TelemetryPage},
-    },
-    providers::telemetry_provider::telemetry_provider_main,
+use crate::pages::telemetry::telemetry_main::{
+    DynGraphData, Lap, TelemetryPage, stacked_graph_style,
 };
+
+use super::graph::graph_main::graph;
 
 impl TelemetryPage {
     pub(in crate::pages::telemetry::normal_mode) fn draw_graphs_normal(
@@ -14,144 +12,55 @@ impl TelemetryPage {
         ui: &mut Ui,
         graphs_rect: Rect,
     ) {
+        let Some(provider) = self.telemetry_provider.as_ref().as_ref() else {
+            return;
+        };
+        // One snapshot per frame, shared by all graphs. If the game has closed there is
+        // nothing to scale the graphs against, so skip drawing them.
+        let Some(telemetry) = provider.snapshot() else {
+            return;
+        };
+        let cur_lap_guard = provider.cur_lap.lock().unwrap();
+        let best_lap_guard = provider.best_lap.lock().unwrap();
+
+        let car_num = self.cur_driver.1 as usize;
+        let cur = &cur_lap_guard[car_num];
+        let best = self
+            .ref_lap_override
+            .as_ref()
+            .unwrap_or(&best_lap_guard[car_num]);
+
+        let graphs = &self.layouts[self.cur_layout_index].graphs;
+
         ui.put(graphs_rect, |ui: &mut Ui| {
             ui.vertical(|ui| {
                 let margins = 64.0;
-                for (i, graph_info) in self.layouts[self.cur_layout_index]
-                    .graphs
-                    .iter()
-                    .enumerate()
-                {
-                    let cur_lap_guard = self
-                        .telemetry_provider
-                        .as_ref()
-                        .as_ref()
-                        .unwrap()
-                        .cur_lap
-                        .lock()
-                        .unwrap();
-                    let best_lap_guard = self
-                        .telemetry_provider
-                        .as_ref()
-                        .as_ref()
-                        .unwrap()
-                        .best_lap
-                        .lock()
-                        .unwrap();
-                    let cur = &cur_lap_guard[self.cur_driver.1 as usize];
-
-                    let best: &telemetry_provider_main::Lap;
-                    if let Some(best_lap) = &self.ref_lap_override {
-                        best = best_lap;
-                    } else {
-                        best = &best_lap_guard[self.cur_driver.1 as usize];
-                    }
-
+                for (i, graph_info) in graphs.iter().enumerate() {
+                    let value_index = graph_info.ref_val_type as usize;
                     let dyn_graph_data = DynGraphData {
                         cur_lap: Lap {
-                            values: &cur.datapoints[graph_info.ref_val_type.clone() as usize],
+                            values: &cur.datapoints[value_index],
                             distances: &cur.distances,
                         },
                         ref_lap: Lap {
-                            values: &best.datapoints[graph_info.ref_val_type.clone() as usize],
+                            values: &best.datapoints[value_index],
                             distances: &best.distances,
                         },
                     };
 
-                    if self.layouts[self.cur_layout_index].graphs.len() == 1 {
-                        graph(
-                            ui,
-                            graph_info,
-                            &dyn_graph_data,
-                            self.cur_driver.1 as usize,
-                            vec2(
-                                graphs_rect.width(),
-                                graph_info.size_percent * graphs_rect.height(),
-                            ),
-                            CornerRadius::same(24),
-                            margins,
-                            &self
-                                .telemetry_provider
-                                .as_ref()
-                                .as_ref()
-                                .unwrap()
-                                .get_telemetry_object(),
-                        );
-                        continue;
-                    }
-
-                    if i == 0 {
-                        graph(
-                            ui,
-                            graph_info,
-                            &dyn_graph_data,
-                            self.cur_driver.1 as usize,
-                            vec2(
-                                graphs_rect.width(),
-                                graph_info.size_percent * graphs_rect.height() - 3.0, // - 3.0 to
-                                                                                      // adjust for spacing because why tf not make it 3 px :D
-                            ),
-                            CornerRadius {
-                                nw: 24,
-                                ne: 24,
-                                sw: 0,
-                                se: 0,
-                            },
-                            margins,
-                            &self
-                                .telemetry_provider
-                                .as_ref()
-                                .as_ref()
-                                .unwrap()
-                                .get_telemetry_object(),
-                        );
-                        continue;
-                    }
-
-                    if i == self.layouts[self.cur_layout_index].graphs.len() - 1 {
-                        graph(
-                            ui,
-                            graph_info,
-                            &dyn_graph_data,
-                            self.cur_driver.1 as usize,
-                            vec2(
-                                graphs_rect.width(),
-                                graph_info.size_percent * graphs_rect.height(),
-                            ),
-                            CornerRadius {
-                                nw: 0,
-                                ne: 0,
-                                sw: 24,
-                                se: 24,
-                            },
-                            margins,
-                            &self
-                                .telemetry_provider
-                                .as_ref()
-                                .as_ref()
-                                .unwrap()
-                                .get_telemetry_object(),
-                        );
-                        continue;
-                    }
-
+                    let (corner_radius, height_adjust) = stacked_graph_style(i, graphs.len());
                     graph(
                         ui,
                         graph_info,
                         &dyn_graph_data,
-                        self.cur_driver.1 as usize,
+                        car_num,
                         vec2(
                             graphs_rect.width(),
-                            graph_info.size_percent * graphs_rect.height() - 3.0,
+                            graph_info.size_percent * graphs_rect.height() + height_adjust,
                         ),
-                        CornerRadius::same(0),
+                        corner_radius,
                         margins,
-                        &self
-                            .telemetry_provider
-                            .as_ref()
-                            .as_ref()
-                            .unwrap()
-                            .get_telemetry_object(),
+                        &telemetry,
                     );
                 }
             })

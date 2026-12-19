@@ -75,14 +75,31 @@ pub(super) struct GraphInfo {
 }
 #[derive(Clone, Debug)]
 pub(super) struct Lap<'a> {
-    pub(super) values: &'a Vec<f32>,
-    pub(super) distances: &'a Vec<f32>,
+    pub(super) values: &'a [f32],
+    pub(super) distances: &'a [f32],
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct DynGraphData<'a> {
     pub(super) cur_lap: Lap<'a>,
     pub(super) ref_lap: Lap<'a>,
+}
+
+/// Corner rounding and height adjustment for graph `index` in a vertical stack of `count`
+/// graphs: only the outer corners of the stack are rounded, and every graph except the last
+/// gives up 3 px for the spacing to the next one.
+pub(super) fn stacked_graph_style(index: usize, count: usize) -> (CornerRadius, f32) {
+    const RADIUS: u8 = 24;
+    let top = if index == 0 { RADIUS } else { 0 };
+    let is_last = index + 1 == count;
+    let bottom = if is_last { RADIUS } else { 0 };
+    let corner_radius = CornerRadius {
+        nw: top,
+        ne: top,
+        sw: bottom,
+        se: bottom,
+    };
+    (corner_radius, if is_last { 0.0 } else { -3.0 })
 }
 
 impl TelemetryPage {

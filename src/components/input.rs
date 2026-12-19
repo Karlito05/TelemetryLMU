@@ -20,7 +20,7 @@ pub fn input(
 
     let response = ui.put(
         usable_rect,
-        TextEdit::singleline(text) // ← pass it straight through
+        TextEdit::singleline(text)
             .font(font)
             .frame(Frame::NONE)
             .min_size(usable_rect.size())
@@ -29,9 +29,10 @@ pub fn input(
             .margin(Margin::same(2)),
     );
 
-    // I mean not good but what you gonna do about it
-    if text.len() > max {
-        text.pop();
+    // Enforce the limit in characters (not bytes), cutting on a char boundary. This also trims
+    // pasted text that is longer than `max` in one go.
+    if let Some((byte_index, _)) = text.char_indices().nth(max) {
+        text.truncate(byte_index);
     }
 
     response

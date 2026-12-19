@@ -23,7 +23,7 @@ impl MapPage {
                 let a_diff = (a.time_since_lap_start - target_time).abs();
                 let b_diff = (b.time_since_lap_start - target_time).abs();
 
-                a_diff.partial_cmp(&b_diff).unwrap()
+                a_diff.total_cmp(&b_diff)
             })
             .map(|(i, _)| i)
             .unwrap_or_default();
